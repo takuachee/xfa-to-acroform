@@ -1,10 +1,13 @@
 """Detect XFA forms in PDF files."""
 
 import io
+import logging
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 import pikepdf
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -87,7 +90,14 @@ def _collect_packet_names(xfa: pikepdf.Object) -> List[str]:
 
 def _infer_type(xfa: pikepdf.Object, packet_names: List[str]) -> str:
     """Heuristically classify as static or dynamic XFA."""
-    template_bytes = _read_template_bytes(xfa, packet_names)
+    try:
+        template_bytes = _read_template_bytes(xfa, packet_names)
+    except Exception as exc:
+        logger.warning(
+            "Failed to read template bytes during XFA type inference: %s", exc,
+        )
+        return "unknown"
+
     if template_bytes is None:
         return "unknown"
 
@@ -107,11 +117,17 @@ def _read_template_bytes(xfa: pikepdf.Object, packet_names: List[str]) -> Option
             if str(items[i]) == "template":
                 try:
                     return items[i + 1].read_bytes()
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "Could not read 'template' packet stream: %s", exc,
+                    )
                     return None
     else:
         try:
             return xfa.read_bytes()
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Could not read monolithic XFA stream: %s", exc,
+            )
             return None
     return None

@@ -18,6 +18,7 @@ option.  The parent holds the group name in ``/T`` and the selected value in
 ``/V``; each kid widget holds its export value in ``/AS`` and ``/AP``.
 """
 
+import logging
 import math
 from typing import Dict, List, Optional, Tuple
 
@@ -25,9 +26,14 @@ import pikepdf
 
 from .models import FormField, FormSchema, PageInfo
 
+logger = logging.getLogger(__name__)
+
 # ── Bezier kappa for circle approximation ────────────────────────────────────
 # 4/3 * tan(π/8)  ≈  0.5523
 _KAPPA: float = 4.0 / 3.0 * math.tan(math.pi / 8.0)
+
+# ── Minimum field dimension (points) ────────────────────────────────────────
+_MIN_DIMENSION: float = 1.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -134,6 +140,11 @@ def _add_fields_to_page(
     radio_groups: Dict[str, List[FormField]] = {}
 
     for ff in page_info.fields:
+        # Clamp and validate field geometry against page boundaries.
+        ff = _clamp_field(ff, page_info.width, page_info.height)
+        if ff is None:
+            continue
+
         if ff.field_type == "radio" and ff.group_name:
             radio_groups.setdefault(ff.group_name, []).append(ff)
         else:
@@ -154,6 +165,78 @@ def _add_fields_to_page(
         page_obj["/Annots"] = pikepdf.Array(annots)
 
     return top_level_fields
+
+
+def _clamp_field(ff: FormField, page_width: float, page_height: float) -> Optional[FormField]:
+    """Return a (possibly adjusted) copy of *ff* with coordinates clamped to page.
+
+    Returns ``None`` if the field has zero or negative dimensions after
+    applying the minimum size floor.
+    """
+    import dataclasses
+
+    x = ff.x
+    y = ff.y
+    width = ff.width
+    height = ff.height
+    clamped = False
+
+    # Enforce minimum dimensions.
+    if width <= 0:
+        logger.warning(
+            "Field %r has non-positive width %g; using minimum %g pt",
+            ff.name, width, _MIN_DIMENSION,
+        )
+        width = _MIN_DIMENSION
+        clamped = True
+    if height <= 0:
+        logger.warning(
+            "Field %r has non-positive height %g; using minimum %g pt",
+            ff.name, height, _MIN_DIMENSION,
+        )
+        height = _MIN_DIMENSION
+        clamped = True
+
+    # Clamp x to [0, page_width - width].
+    if x < 0:
+        logger.warning(
+            "Field %r x=%g is negative; clamping to 0", ff.name, x,
+        )
+        x = 0.0
+        clamped = True
+    if x + width > page_width:
+        new_width = max(_MIN_DIMENSION, page_width - x)
+        if new_width != width:
+            logger.warning(
+                "Field %r extends beyond right page edge (x=%g, w=%g, page_w=%g); "
+                "clamping width to %g",
+                ff.name, x, width, page_width, new_width,
+            )
+            width = new_width
+            clamped = True
+
+    # Clamp y to [0, page_height - height].
+    if y < 0:
+        logger.warning(
+            "Field %r y=%g is negative; clamping to 0", ff.name, y,
+        )
+        y = 0.0
+        clamped = True
+    if y + height > page_height:
+        new_height = max(_MIN_DIMENSION, page_height - y)
+        if new_height != height:
+            logger.warning(
+                "Field %r extends beyond top page edge (y=%g, h=%g, page_h=%g); "
+                "clamping height to %g",
+                ff.name, y, height, page_height, new_height,
+            )
+            height = new_height
+            clamped = True
+
+    if clamped:
+        ff = dataclasses.replace(ff, x=x, y=y, width=width, height=height)
+
+    return ff
 
 
 def _build_widget(
@@ -177,6 +260,10 @@ def _build_widget(
         return _signature_widget(pdf, ff, rect)
     else:
         # Unknown — render as text.
+        logger.warning(
+            "Field %r has unknown field_type %r; rendering as text field",
+            ff.name, ft,
+        )
         return _text_widget(pdf, ff, rect, helv_ref)
 
 
@@ -623,5 +710,15 @@ def _std_font(pdf: pikepdf.Pdf, base_font: str) -> pikepdf.Dictionary:
 
 
 def _pdf_escape(text: str) -> str:
-    """Minimal escaping for text inside a PDF literal string."""
-    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    """Minimal escaping for text inside a PDF literal string.
+
+    Escapes backslash, parentheses, and newline characters per the PDF spec.
+    """
+    return (
+        text
+        .replace("\\", "\\\\")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
