@@ -17,10 +17,13 @@ The conversion applied here is::
     pdf_y = page_height - xfa_y - field_height
 """
 
+import logging
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Tuple
 
 from .models import FormField, FormSchema, PageInfo
+
+logger = logging.getLogger(__name__)
 
 # ── Default page size (US Letter, in points) ─────────────────────────────────
 _LETTER_W: float = 8.5 * 72   # 612 pt
@@ -152,16 +155,21 @@ def _walk_subform(
     offset_x: float,
     offset_y: float,
     page_idx: int,
-) -> None:
+) -> int:
     """Recursively traverse a <subform> element collecting fields.
 
     Accumulates the subform's own ``x``/``y`` offsets onto the running
     ``offset_x``/``offset_y`` so that child positions are absolute.
+
+    Returns the (possibly incremented) page index after processing this
+    subform's children.
     """
     my_x = _pts(subform.get("x", "0")) or 0.0
     my_y = _pts(subform.get("y", "0")) or 0.0
     abs_x = offset_x + my_x
     abs_y = offset_y + my_y
+
+    current_page_idx = page_idx
 
     for child in subform:
         local = _lname(child.tag)
@@ -171,17 +179,49 @@ def _walk_subform(
             continue
 
         elif local == "subform":
-            _walk_subform(child, schema, abs_x, abs_y, page_idx)
+            # Check for pagePosition attribute — indicates a new page boundary.
+            page_position = child.get("pagePosition", "")
+            if page_position in ("new", "any") and current_page_idx > page_idx:
+                # This subform starts on a new page relative to the first one.
+                current_page_idx += 1
+            elif _is_page_level_subform(child, schema):
+                # Heuristic: subform dimensions match a known page — treat as
+                # a page-level container and bump the page index after the first.
+                if current_page_idx > page_idx:
+                    current_page_idx += 1
+
+            current_page_idx = _walk_subform(
+                child, schema, abs_x, abs_y, current_page_idx
+            )
 
         elif local == "field":
-            ff = _parse_field(child, abs_x, abs_y, page_idx, schema)
-            if ff is not None and 0 <= page_idx < len(schema.pages):
-                schema.pages[page_idx].fields.append(ff)
+            ff = _parse_field(child, abs_x, abs_y, current_page_idx, schema)
+            if ff is not None and 0 <= current_page_idx < len(schema.pages):
+                schema.pages[current_page_idx].fields.append(ff)
 
         elif local == "exclGroup":
-            _walk_excl_group(child, schema, abs_x, abs_y, page_idx)
+            _walk_excl_group(child, schema, abs_x, abs_y, current_page_idx)
 
         # <draw> elements are static content (text, images); skip.
+
+    return current_page_idx
+
+
+def _is_page_level_subform(subform: ET.Element, schema: FormSchema) -> bool:
+    """Return True when a subform's dimensions approximately match a known page."""
+    w_raw = subform.get("w", "")
+    h_raw = subform.get("h", "")
+    if not w_raw or not h_raw:
+        return False
+    w = _pts(w_raw)
+    h = _pts(h_raw)
+    if w is None or h is None:
+        return False
+    tolerance = 2.0  # points
+    for page in schema.pages:
+        if abs(w - page.width) <= tolerance and abs(h - page.height) <= tolerance:
+            return True
+    return False
 
 
 def _walk_excl_group(
@@ -221,8 +261,24 @@ def _parse_field(
 ) -> Optional[FormField]:
     name = el.get("name", "") or f"field_{id(el)}"
 
-    xfa_x = (_pts(el.get("x", "0")) or 0.0) + offset_x
-    xfa_y = (_pts(el.get("y", "0")) or 0.0) + offset_y
+    raw_x = _pts(el.get("x", "0"))
+    raw_y = _pts(el.get("y", "0"))
+
+    if raw_x is None:
+        logger.warning(
+            "Field %r has unparseable x coordinate %r; defaulting to 0",
+            name, el.get("x"),
+        )
+        raw_x = 0.0
+    if raw_y is None:
+        logger.warning(
+            "Field %r has unparseable y coordinate %r; defaulting to 0",
+            name, el.get("y"),
+        )
+        raw_y = 0.0
+
+    xfa_x = raw_x + offset_x
+    xfa_y = raw_y + offset_y
     width  = _pts(el.get("w", "")) or 72.0
     height = _pts(el.get("h", "")) or 18.0
 
@@ -231,12 +287,17 @@ def _parse_field(
         page_h = schema.pages[page_idx].height
         pdf_y = page_h - xfa_y - height
     else:
+        logger.warning(
+            "Field %r references page %d but only %d page(s) exist; "
+            "placing on page 0",
+            name, page_idx, len(schema.pages),
+        )
         pdf_y = 0.0
     pdf_x = xfa_x
 
     # ── UI type ─────────────────────────────────────────────────────────────
     ui_el = _child(el, "ui")
-    field_type, extra = _parse_ui(ui_el)
+    field_type, extra = _parse_ui(ui_el, name)
 
     # ── Caption / label ─────────────────────────────────────────────────────
     label = _extract_caption(el)
@@ -288,7 +349,7 @@ def _parse_field(
     )
 
 
-def _parse_ui(ui_el: Optional[ET.Element]) -> Tuple[str, dict]:
+def _parse_ui(ui_el: Optional[ET.Element], field_name: str = "") -> Tuple[str, dict]:
     """Map the <ui> child element to an AcroForm field type string."""
     if ui_el is None:
         return "text", {}
@@ -331,50 +392,75 @@ def _parse_ui(ui_el: Optional[ET.Element]) -> Tuple[str, dict]:
         elif local == "button":
             return "button", extra
 
-    # Unknown / unrecognised UI — fall back to text.
+    # Unknown / unrecognised UI — fall back to text and log a warning.
+    known_locals = [_lname(c.tag) for c in ui_el]
+    if known_locals:
+        logger.warning(
+            "Field %r has unrecognised <ui> child element(s) %r; "
+            "falling back to text field",
+            field_name, known_locals,
+        )
     return "text", extra
 
 
-def _extract_caption(el: ET.Element) -> str:
-    caption = _child(el, "caption")
-    if caption is None:
+def _extract_caption(el: Optional[ET.Element]) -> str:
+    if el is None:
         return ""
-    value = _child(caption, "value")
-    if value is None:
-        return ""
-    for child in value:
-        local = _lname(child.tag)
-        if local in ("text", "para") and child.text:
-            return child.text.strip()
-    return ""
-
-
-def _extract_default_value(el: ET.Element) -> str:
-    value_el = _child(el, "value")
-    if value_el is None:
-        return ""
-    for child in value_el:
-        local = _lname(child.tag)
-        if local in ("text", "integer", "float", "decimal", "date", "time",
-                     "dateTime", "boolean", "exData"):
-            if child.text:
+    try:
+        caption = _child(el, "caption")
+        if caption is None:
+            return ""
+        value = _child(caption, "value")
+        if value is None:
+            return ""
+        for child in value:
+            local = _lname(child.tag)
+            if local in ("text", "para") and child.text:
                 return child.text.strip()
-    return ""
+        return ""
+    except Exception:
+        logger.warning("Exception while extracting caption from element; returning empty string", exc_info=True)
+        return ""
 
 
-def _extract_items(el: ET.Element) -> Tuple[List[str], List[str]]:
+def _extract_default_value(el: Optional[ET.Element]) -> str:
+    if el is None:
+        return ""
+    try:
+        value_el = _child(el, "value")
+        if value_el is None:
+            return ""
+        for child in value_el:
+            local = _lname(child.tag)
+            if local in ("text", "integer", "float", "decimal", "date", "time",
+                         "dateTime", "boolean", "exData"):
+                if child.text:
+                    return child.text.strip()
+        return ""
+    except Exception:
+        logger.warning("Exception while extracting default value from element; returning empty string", exc_info=True)
+        return ""
+
+
+def _extract_items(el: Optional[ET.Element]) -> Tuple[List[str], List[str]]:
     """Return (display_labels, export_values) for choice / radio fields."""
     display: List[str] = []
     values: List[str] = []
 
-    # <items> may appear directly under <field> or under <ui><choiceList>.
-    for items_el in _iter_all(el, "items"):
-        save = items_el.get("save", "0")
-        texts = [c.text.strip() for c in items_el if c.text]
-        if save == "1":
-            values = texts
-        else:
-            display = texts
+    if el is None:
+        return display, values
+
+    try:
+        # <items> may appear directly under <field> or under <ui><choiceList>.
+        for items_el in _iter_all(el, "items"):
+            save = items_el.get("save", "0")
+            texts = [c.text.strip() for c in items_el if c.text]
+            if save == "1":
+                values = texts
+            else:
+                display = texts
+    except Exception:
+        logger.warning("Exception while extracting items from element; returning empty lists", exc_info=True)
 
     return display, values
 
@@ -433,6 +519,7 @@ def _pts(value: Optional[str]) -> Optional[float]:
     """Convert an XFA measurement string to PDF points.
 
     Returns ``None`` when the value is empty, a percentage, or unparseable.
+    Returns ``0.0`` for a bare ``"0"`` (no units).
     """
     if not value:
         return None
