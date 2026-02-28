@@ -230,3 +230,362 @@ class TestParseEdgeCases:
         schema = parse_xfa_template(xml)
         f = schema.pages[0].fields[0]
         assert f.field_type == "text"
+
+
+# ── Additional parser edge-case tests ─────────────────────────────────────────
+
+
+class TestDeeplyNestedSubforms:
+    """Field inside subform inside subform inside root subform."""
+
+    def test_field_found_in_triple_nested_subform(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform name="outer" layout="position" x="0" y="0" w="8.5in" h="11in">
+              <subform name="middle" layout="position" x="0.5in" y="0.5in">
+                <subform name="inner" layout="position" x="0.25in" y="0.25in">
+                  <field name="DeepField" x="0" y="0" w="2in" h="0.25in">
+                    <ui><textEdit/></ui>
+                  </field>
+                </subform>
+              </subform>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        assert len(schema.pages) == 1
+        names = [f.name for f in schema.pages[0].fields]
+        assert "DeepField" in names
+
+    def test_nested_field_coordinates_accumulate_offsets(self):
+        # outer x=0.5in, middle x=0.25in, field x=0.25in
+        # total xfa_x = 0.5in + 0.25in + 0.25in = 1in = 72pt
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform name="outer" layout="position" x="0" y="0" w="8.5in" h="11in">
+              <subform name="middle" layout="position" x="0.5in" y="0in">
+                <subform name="inner" layout="position" x="0.25in" y="0in">
+                  <field name="DeepField" x="0.25in" y="0in" w="2in" h="0.25in">
+                    <ui><textEdit/></ui>
+                  </field>
+                </subform>
+              </subform>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.x == pytest.approx(72.0, rel=1e-3)  # 1in = 72pt
+
+
+class TestBareNumberCoordinates:
+    """Fields with x/y as bare numbers (no unit suffix) should be treated as points."""
+
+    def test_bare_x_treated_as_points(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="BareField" x="36" y="72" w="144" h="18">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        # x=36pt stays as 36pt (half an inch)
+        assert f.x == pytest.approx(36.0, abs=1.0)
+
+    def test_bare_w_treated_as_points(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="BareField" x="0" y="0" w="200" h="20">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.width == pytest.approx(200.0, abs=1.0)
+        assert f.height == pytest.approx(20.0, abs=1.0)
+
+
+class TestMissingWidthHeight:
+    """<field> with no w/h attributes should use default dimensions."""
+
+    def test_missing_w_uses_default(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="NoSize" x="1in" y="1in">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        # Parser defaults: w=72pt (1in), h=18pt (0.25in)
+        assert f.width > 0
+        assert f.height > 0
+
+    def test_missing_h_uses_default(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="NoHeight" x="1in" y="1in" w="2in">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.height > 0
+
+
+class TestZeroWidthHeight:
+    """<field> with w/h of "0" should not crash and should use safe defaults."""
+
+    def test_zero_width_does_not_crash(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="ZeroSize" x="1in" y="1in" w="0" h="0">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        # Should parse without raising
+        assert len(schema.pages[0].fields) == 1
+
+    def test_zero_width_field_has_positive_dims(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="ZeroSize" x="1in" y="1in" w="0" h="0">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        # Parser uses `or 72.0` / `or 18.0` so 0 → default
+        assert f.width > 0
+        assert f.height > 0
+
+
+class TestLegalPageSize:
+    """<medium stock="legal"> should give height 14in = 1008pt."""
+
+    def test_legal_page_height(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="14in">
+            <pageSet>
+              <pageArea name="Page1">
+                <medium stock="legal"/>
+              </pageArea>
+            </pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="14in">
+              <field name="f1" x="1in" y="1in" w="2in" h="0.25in">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        assert len(schema.pages) == 1
+        assert schema.pages[0].height == pytest.approx(14.0 * 72, rel=1e-3)
+
+    def test_legal_page_width(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="Page1">
+                <medium stock="legal"/>
+              </pageArea>
+            </pageSet>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        assert schema.pages[0].width == pytest.approx(8.5 * 72, rel=1e-3)
+
+
+class TestPageAreaExplicitDimensions:
+    """<pageArea> with explicit w/h attributes (no <medium>) should use those."""
+
+    def test_explicit_page_area_width_height(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="Page1" w="7in" h="9in">
+              </pageArea>
+            </pageSet>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        assert len(schema.pages) == 1
+        assert schema.pages[0].width == pytest.approx(7.0 * 72, rel=1e-3)
+        assert schema.pages[0].height == pytest.approx(9.0 * 72, rel=1e-3)
+
+
+class TestRequiredAndReadonly:
+    """Test that required/readonly flags are extracted correctly."""
+
+    def _make_xml(self, field_attrs="", validate_attrs="", extra_elements=""):
+        template = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="F1" x="1in" y="1in" w="2in" h="0.25in" {field_attrs}>
+                <ui><textEdit/></ui>
+                {extra_elements}
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        return template.encode("utf-8")
+
+    def test_required_when_nulltest_error(self):
+        xml = self._make_xml(
+            extra_elements='<validate nullTest="error"/>'
+        )
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.required is True
+
+    def test_required_when_nulltest_warning(self):
+        xml = self._make_xml(
+            extra_elements='<validate nullTest="warning"/>'
+        )
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.required is True
+
+    def test_not_required_when_nulltest_disabled(self):
+        xml = self._make_xml(
+            extra_elements='<validate nullTest="disabled"/>'
+        )
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.required is False
+
+    def test_not_required_by_default(self):
+        xml = self._make_xml()
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.required is False
+
+    def test_readonly_when_access_readOnly(self):
+        xml = self._make_xml(field_attrs='access="readOnly"')
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.readonly is True
+
+    def test_not_readonly_by_default(self):
+        xml = self._make_xml()
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.readonly is False
+
+
+class TestTooltipExtraction:
+    """Test that tooltip is extracted from <assist><toolTip>."""
+
+    def test_tooltip_extracted(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="TipField" x="1in" y="1in" w="2in" h="0.25in">
+                <ui><textEdit/></ui>
+                <assist>
+                  <toolTip>Enter your full name here.</toolTip>
+                </assist>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.tooltip == "Enter your full name here."
+
+    def test_tooltip_empty_when_absent(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="NoTip" x="1in" y="1in" w="2in" h="0.25in">
+                <ui><textEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.tooltip == ""
+
+    def test_tooltip_whitespace_stripped(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="TipField" x="1in" y="1in" w="2in" h="0.25in">
+                <ui><textEdit/></ui>
+                <assist>
+                  <toolTip>  Spaced tip  </toolTip>
+                </assist>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.tooltip == "Spaced tip"
+
+
+class TestPasswordFieldType:
+    """Test that <passwordEdit> maps to field_type='password'."""
+
+    def test_password_field_type(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="Pwd" x="1in" y="1in" w="2in" h="0.25in">
+                <ui><passwordEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.field_type == "password"
+
+    def test_password_field_name(self):
+        xml = b"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb" w="8.5in" h="11in">
+            <pageSet><pageArea><medium stock="letter"/></pageArea></pageSet>
+            <subform layout="position" x="0" y="0" w="8.5in" h="11in">
+              <field name="SecretPass" x="1in" y="1in" w="2in" h="0.25in">
+                <ui><passwordEdit/></ui>
+              </field>
+            </subform>
+          </subform>
+        </template>"""
+        schema = parse_xfa_template(xml)
+        f = schema.pages[0].fields[0]
+        assert f.name == "SecretPass"

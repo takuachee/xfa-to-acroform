@@ -277,3 +277,158 @@ class TestSignatureAndButton:
             f = list(pdf.Root.AcroForm.Fields)[0]
             assert str(f["/FT"]) == "/Btn"
             assert int(f["/Ff"]) & (1 << 16)
+
+
+# ── Additional builder tests ───────────────────────────────────────────────────
+
+
+class TestReadonlyFlag:
+    """readonly=True must set the ReadOnly bit (bit 1) in /Ff."""
+
+    def test_readonly_sets_bit_in_text_field(self, tmp_path):
+        schema = _make_schema(_field(readonly=True))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            ff_val = int(f["/Ff"])
+            assert ff_val & 1, "ReadOnly bit (1) should be set"
+
+    def test_not_readonly_does_not_set_bit(self, tmp_path):
+        schema = _make_schema(_field(readonly=False))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            ff_val = int(f["/Ff"])
+            assert not (ff_val & 1), "ReadOnly bit (1) should NOT be set"
+
+    def test_readonly_checkbox(self, tmp_path):
+        schema = _make_schema(_field(field_type="checkbox", readonly=True))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            ff_val = int(f["/Ff"])
+            assert ff_val & 1
+
+
+class TestTooltipOnWidget:
+    """tooltip is set as /TU on the widget annotation."""
+
+    def test_tooltip_set_as_tu(self, tmp_path):
+        schema = _make_schema(_field(tooltip="Enter your name"))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert str(f["/TU"]) == "Enter your name"
+
+    def test_label_used_as_tu_when_no_tooltip(self, tmp_path):
+        schema = _make_schema(_field(tooltip="", label="Full Name"))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert str(f["/TU"]) == "Full Name"
+
+    def test_tooltip_takes_precedence_over_label(self, tmp_path):
+        schema = _make_schema(_field(tooltip="My tip", label="My Label"))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert str(f["/TU"]) == "My tip"
+
+    def test_tu_on_checkbox(self, tmp_path):
+        schema = _make_schema(_field(field_type="checkbox", tooltip="Check this"))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert str(f["/TU"]) == "Check this"
+
+
+class TestPasswordFieldBuilder:
+    """Password fields should use /FT /Tx and have the Password bit set."""
+
+    def test_password_ft_is_tx(self, tmp_path):
+        schema = _make_schema(_field(field_type="password"))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert str(f["/FT"]) == "/Tx"
+
+    def test_password_ff_has_password_bit(self, tmp_path):
+        schema = _make_schema(_field(field_type="password"))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            ff_val = int(f["/Ff"])
+            # Password bit is bit 14 (1-indexed) = 1 << 13
+            assert ff_val & (1 << 13), "Password bit (1<<13) should be set"
+
+
+class TestEmptyOptionsCombobox:
+    """An empty options list on a combobox produces no /Opt key."""
+
+    def test_no_opt_when_options_empty(self, tmp_path):
+        schema = _make_schema(_field(field_type="combobox", options=[], option_values=[]))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert "/Opt" not in f
+
+    def test_ft_still_ch_with_empty_options(self, tmp_path):
+        schema = _make_schema(_field(field_type="combobox", options=[]))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            assert str(f["/FT"]) == "/Ch"
+
+
+class TestZeroFieldPage:
+    """A page with no fields at all should still produce a valid PDF page."""
+
+    def test_zero_field_page_is_valid(self, tmp_path):
+        schema = FormSchema(title="Empty Page Form")
+        schema.pages.append(PageInfo(612, 792, fields=[]))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            assert len(pdf.pages) == 1
+
+    def test_zero_field_page_has_no_annots(self, tmp_path):
+        schema = FormSchema(title="Empty Page Form")
+        schema.pages.append(PageInfo(612, 792, fields=[]))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            annots = pdf.pages[0].get("/Annots", [])
+            assert len(list(annots)) == 0
+
+    def test_zero_field_page_acroform_fields_empty(self, tmp_path):
+        schema = FormSchema(title="Empty Page Form")
+        schema.pages.append(PageInfo(612, 792, fields=[]))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            acroform_fields = list(pdf.Root.AcroForm.Fields)
+            assert len(acroform_fields) == 0
+
+
+class TestFieldRectCoordinates:
+    """Verify that the field /Rect matches the schema's x, y, w, h values."""
+
+    def test_rect_x_matches(self, tmp_path):
+        schema = _make_schema(_field(x=100.0, y=200.0, width=150.0, height=20.0))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            rect = list(f["/Rect"])
+            assert float(rect[0]) == pytest.approx(100.0, abs=0.5)
+
+    def test_rect_y_matches(self, tmp_path):
+        schema = _make_schema(_field(x=100.0, y=200.0, width=150.0, height=20.0))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            rect = list(f["/Rect"])
+            assert float(rect[1]) == pytest.approx(200.0, abs=0.5)
+
+    def test_rect_x2_matches_x_plus_width(self, tmp_path):
+        schema = _make_schema(_field(x=100.0, y=200.0, width=150.0, height=20.0))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            rect = list(f["/Rect"])
+            assert float(rect[2]) == pytest.approx(250.0, abs=0.5)  # x + width
+
+    def test_rect_y2_matches_y_plus_height(self, tmp_path):
+        schema = _make_schema(_field(x=100.0, y=200.0, width=150.0, height=20.0))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            rect = list(f["/Rect"])
+            assert float(rect[3]) == pytest.approx(220.0, abs=0.5)  # y + height
+
+    def test_rect_for_checkbox(self, tmp_path):
+        schema = _make_schema(_field(field_type="checkbox", x=50.0, y=700.0,
+                                     width=14.0, height=14.0))
+        with _pdf_from_schema(schema, tmp_path) as pdf:
+            f = list(pdf.Root.AcroForm.Fields)[0]
+            rect = list(f["/Rect"])
+            assert float(rect[0]) == pytest.approx(50.0, abs=0.5)
+            assert float(rect[1]) == pytest.approx(700.0, abs=0.5)
