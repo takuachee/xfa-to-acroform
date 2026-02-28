@@ -1,10 +1,13 @@
 """Extract XFA XML packets from PDF files."""
 
 import io
+import logging
 import xml.etree.ElementTree as ET
 from typing import Dict, Optional
 
 import pikepdf
+
+logger = logging.getLogger(__name__)
 
 
 def extract_xfa_packets(pdf_path: str) -> Dict[str, bytes]:
@@ -80,7 +83,11 @@ def _extract(pdf: pikepdf.Pdf) -> Dict[str, bytes]:
         raise ValueError("AcroForm does not contain XFA data.")
 
     xfa = acroform["/XFA"]
-    return _read_packets(xfa)
+    packets = _read_packets(xfa)
+    logger.info(
+        "Extracted %d XFA packet(s): %s", len(packets), list(packets.keys()),
+    )
+    return packets
 
 
 def _read_packets(xfa: pikepdf.Object) -> Dict[str, bytes]:
@@ -93,13 +100,21 @@ def _read_packets(xfa: pikepdf.Object) -> Dict[str, bytes]:
             stream = items[i + 1]
             try:
                 packets[name] = stream.read_bytes()
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Could not read XFA packet %r: %s; storing empty bytes",
+                    name, exc,
+                )
                 packets[name] = b""
     else:
         # Monolithic stream (full XDP document)
         try:
             packets["xdp"] = xfa.read_bytes()
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Could not read monolithic XFA stream: %s; storing empty bytes",
+                exc,
+            )
             packets["xdp"] = b""
 
     return packets
